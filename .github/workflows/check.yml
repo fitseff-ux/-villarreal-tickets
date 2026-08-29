@@ -1,37 +1,109 @@
-name: Check Villarreal tickets
+name: Проверка билетов Manchester United — Villarreal
 
 on:
   schedule:
-    - cron: "0 * * * *"
-  workflow_dispatch:
+    - cron: "17 * * * *" # каждый час, время GitHub — UTC
+  workflow_dispatch: # позволяет запустить проверку вручную
+
+permissions:
+  contents: write
 
 jobs:
-  check:
+  check-tickets:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check ticket page
-        run: |
-          echo "Checking Villarreal ticket page..."
-          curl -L -s "https://villarrealcf.es/en/venta-de-entradas/" > page.html
+      - name: Получить файлы репозитория
+        uses: actions/checkout@v4
 
-      - name: Send Telegram notification
+      - name: Проверить появление билетов
         env:
-          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python - <<'PY'
+          python3 - <<'PY'
+          import json
           import os
-          import requests
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.request import Request, urlopen
 
-          token = os.environ["BOT_TOKEN"]
-          chat_id = os.environ["CHAT_ID"]
+          TICKETS_URL = "https://villarrealcf.es/en/venta-de-entradas/"
+          STATE_FILE = Path(".github/man-utd-villarreal-alert-sent.txt")
 
-          url = f"https://api.telegram.org/bot{token}/sendMessage"
-          text = "🔔 Проверка Villarreal — Manchester United выполнена."
+          request = Request(
+              TICKETS_URL,
+              headers={"User-Agent": "Mozilla/5.0 (GitHub Actions ticket checker)"}
+          )
 
-          requests.post(url, data={
+          try:
+              with urlopen(request, timeout=30) as response:
+                  html = response.read().decode("utf-8", errors="ignore")
+          except Exception as error:
+              print(f"Не удалось открыть страницу билетов: {error}")
+              sys.exit(1)
+
+          text = re.sub(r"<[^>]+>", " ", html)
+          text = re.sub(r"\s+", " ", text).lower()
+
+          has_teams = "manchester united" in text and "villarreal" in text
+          sale_words = (
+              "entradas a la venta",
+              "buy tickets",
+              "tickets on sale",
+              "comprar entradas",
+              "comprar",
+              "buy",
+          )
+          tickets_available = has_teams and any(word in text for word in sale_words)
+
+          if not tickets_available:
+              print("Билеты на нужный матч пока не найдены.")
+              sys.exit(0)
+
+          if STATE_FILE.exists():
+              print("Уведомление уже было отправлено ранее.")
+              sys.exit(0)
+
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          message = (
+              "⚽ Похоже, билеты на Manchester United — Villarreal появились!\\n"
+              f"Проверьте и купите на официальной странице: {TICKETS_URL}"
+          )
+
+          payload = json.dumps({
               "chat_id": chat_id,
-              "text": text
-          })
+              "text": message,
+              "disable_web_page_preview": True
+          }).encode("utf-8")
+
+          telegram_request = Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST"
+          )
+
+          with urlopen(telegram_request, timeout=30) as response:
+              result = json.loads(response.read().decode("utf-8"))
+
+          if not result.get("ok"):
+              raise RuntimeError("Telegram не принял сообщение")
+
+          STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+          STATE_FILE.write_text("Уведомление отправлено.\n", encoding="utf-8")
+          print("Уведомление отправлено.")
           PY
+
+      - name: Запомнить отправленное уведомление
+        run: |
+          if git diff --quiet; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/man-utd-villarreal-alert-sent.txt
+          git commit -m "Запомнить уведомление о билетах"
+          git push
