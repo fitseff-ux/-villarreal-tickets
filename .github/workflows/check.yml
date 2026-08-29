@@ -16,7 +16,7 @@ jobs:
       - name: Получить файлы репозитория
         uses: actions/checkout@v5
 
-      - name: Проверить официальные объявления Villarreal
+      - name: Проверить страницу билетов Villarreal
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -26,78 +26,66 @@ jobs:
           import os
           import re
           import sys
-          from datetime import datetime, timezone
           from pathlib import Path
-          from urllib.parse import urlencode
           from urllib.request import Request, urlopen
 
+          TICKETS_URL = "https://villarrealcf.es/en/venta-de-entradas/"
           STATE_FILE = Path(".github/man-utd-villarreal-2027-alert-sent.txt")
-          API_URL = (
-              "https://villarrealcf.es/wp-json/wp/v2/posts?"
-              + urlencode({
-                  "search": "Manchester United",
-                  "per_page": 100,
-                  "after": "2026-08-01T00:00:00"
-              })
-          )
 
-          def get_json(url):
-              request = Request(
-                  url,
-                  headers={"User-Agent": "Mozilla/5.0 (GitHub Actions ticket checker)"}
-              )
-              with urlopen(request, timeout=30) as response:
-                  return json.loads(response.read().decode("utf-8"))
+          request = Request(
+              TICKETS_URL,
+              headers={
+                  "User-Agent": "Mozilla/5.0",
+                  "Accept-Language": "en-US,en;q=0.9"
+              }
+          )
 
           try:
-              posts = get_json(API_URL)
+              with urlopen(request, timeout=30) as response:
+                  html = response.read().decode("utf-8", errors="ignore")
           except Exception as error:
-              print(f"Не удалось проверить официальный сайт: {error}")
+              print(f"Не удалось открыть страницу билетов: {error}")
               sys.exit(1)
 
-          date_patterns = (
-              r"27\s+de\s+enero\s+de\s+2027",
-              r"27\s+enero\s+2027",
-              r"27\s+january\s+2027",
-              r"27/01/2027",
-              r"2027-01-27",
-          )
-          sale_patterns = (
-              r"entradas.*(?:a la venta|venta|comprar)",
-              r"(?:a la venta|comprar).*entradas",
-              r"tickets?.*(?:on sale|buy)",
-              r"(?:on sale|buy).*tickets?",
+          text = re.sub(r"<[^>]+>", " ", html)
+          text = re.sub(r"\s+", " ", text).lower()
+
+          match = re.search(
+              r"manchester united.{0,1500}villarreal|villarreal.{0,1500}manchester united",
+              text
           )
 
-          found_post = None
+          tickets_available = False
 
-          for post in posts:
-              title = post.get("title", {}).get("rendered", "")
-              content = post.get("content", {}).get("rendered", "")
-              text = re.sub(r"<[^>]+>", " ", title + " " + content)
-              text = re.sub(r"\s+", " ", text).lower()
+          if match:
+              block = match.group(0)
+              has_date = any(date in block for date in (
+                  "27 january 2027",
+                  "27 enero 2027",
+                  "27 de enero de 2027",
+                  "27/01/2027",
+                  "2027-01-27",
+              ))
+              has_sale = any(phrase in block for phrase in (
+                  "entradas a la venta",
+                  "comprar entradas",
+                  "buy tickets",
+                  "tickets on sale",
+              ))
+              tickets_available = has_date and has_sale
 
-              has_teams = "manchester united" in text and "villarreal" in text
-              has_date = any(re.search(pattern, text) for pattern in date_patterns)
-              has_sale = any(re.search(pattern, text) for pattern in sale_patterns)
-
-              if has_teams and has_date and has_sale:
-                  found_post = post
-                  break
-
-          if not found_post:
-              print("Нового подтверждённого объявления о билетах пока нет.")
+          if not tickets_available:
+              print("Подтверждённой продажи билетов на нужный матч пока нет.")
               sys.exit(0)
 
           if STATE_FILE.exists():
               print("Уведомление по этому матчу уже отправлялось.")
               sys.exit(0)
 
-          link = found_post.get("link", "https://villarrealcf.es/")
           message = (
-              "⚽ Билеты на Manchester United — Villarreal, "
-              "27 января 2027, появились в официальном объявлении Villarreal!\\n"
-              f"Проверить: {link}"
+              "⚽ Билеты на Manchester United — Villarreal "
+              "27 января 2027 появились!\\n"
+              f"Официальная страница: {TICKETS_URL}"
           )
 
           payload = json.dumps({
@@ -119,11 +107,8 @@ jobs:
           if not result.get("ok"):
               raise RuntimeError("Telegram не принял сообщение")
 
-          STATE_FILE.write_text(
-              "Уведомление о билетах отправлено.\n",
-              encoding="utf-8"
-          )
-          print("Подтверждённое уведомление отправлено.")
+          STATE_FILE.write_text("Уведомление отправлено.\n", encoding="utf-8")
+          print("Уведомление отправлено.")
           PY
 
       - name: Запомнить отправленное уведомление
