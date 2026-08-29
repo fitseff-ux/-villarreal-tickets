@@ -1,8 +1,9 @@
-name: Проверка билетов Manchester United — Villarreal
+name: Проверка билетов на матчи против Manchester United
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "17 * * * *" # проверка билетов каждый час
+    - cron: "0 18 * * *" # 21:00 по Минску (UTC+3)
   workflow_dispatch:
 
 permissions:
@@ -13,111 +14,104 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Получить файлы репозитория
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
 
-      - name: Проверить страницу билетов Villarreal
+      - name: Проверить официальные страницы билетов
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WORKFLOW_SCHEDULE: ${{ github.event.schedule }}
         run: |
           python3 - <<'PY'
-          import json
-          import os
-          import re
-          import sys
+          import json, os, re
           from pathlib import Path
           from urllib.request import Request, urlopen
 
-          TICKETS_URL = "https://villarrealcf.es/en/venta-de-entradas/"
-          STATE_FILE = Path(".github/man-utd-villarreal-2027-alert-sent.txt")
+          TARGETS = [
+              {
+                  "name": "Atlético Madrid — Manchester United (13.10.2026)",
+                  "url": "https://entradas.atleticodemadrid.com/clubatleticodemadridchampions/events",
+                  "a": r"atl[eé]tico(?: de madrid)?",
+                  "b": r"manchester united",
+                  "dates": ("13 octubre 2026", "13 de octubre de 2026", "13/10/2026"),
+                  "state": ".github/atleti-man-utd-alert-sent.txt",
+              },
+              {
+                  "name": "Villarreal — Manchester United (27.01.2027)",
+                  "url": "https://villarrealcf.es/en/venta-de-entradas/",
+                  "a": r"villarreal",
+                  "b": r"manchester united",
+                  "dates": ("27 january 2027", "27 enero 2027", "27/01/2027"),
+                  "state": ".github/villarreal-man-utd-alert-sent.txt",
+              },
+          ]
 
-          request = Request(
-              TICKETS_URL,
-              headers={
-                  "User-Agent": "Mozilla/5.0",
-                  "Accept-Language": "en-US,en;q=0.9"
-              }
-          )
-
-          try:
+          def send(text):
+              data = json.dumps({
+                  "chat_id": os.environ["TELEGRAM_CHAT_ID"],
+                  "text": text,
+                  "disable_web_page_preview": True
+              }).encode()
+              request = Request(
+                  f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
+                  data=data,
+                  headers={"Content-Type": "application/json"},
+                  method="POST"
+              )
               with urlopen(request, timeout=30) as response:
-                  html = response.read().decode("utf-8", errors="ignore")
-          except Exception as error:
-              print(f"Не удалось открыть страницу билетов: {error}")
-              sys.exit(1)
+                  if not json.loads(response.read()).get("ok"):
+                      raise RuntimeError("Telegram не принял сообщение")
 
-          text = re.sub(r"<[^>]+>", " ", html)
-          text = re.sub(r"\s+", " ", text).lower()
+          found = []
 
-          match = re.search(
-              r"manchester united.{0,1500}villarreal|villarreal.{0,1500}manchester united",
-              text
-          )
+          for target in TARGETS:
+              try:
+                  request = Request(target["url"], headers={"User-Agent": "Mozilla/5.0"})
+                  with urlopen(request, timeout=30) as response:
+                      html = response.read().decode("utf-8", errors="ignore")
 
-          tickets_available = False
+                  text = re.sub(r"<[^>]+>", " ", html)
+                  text = re.sub(r"\s+", " ", text).lower()
 
-          if match:
-              block = match.group(0)
-              has_date = any(date in block for date in (
-                  "27 january 2027",
-                  "27 enero 2027",
-                  "27 de enero de 2027",
-                  "27/01/2027",
-                  "2027-01-27",
-              ))
-              has_sale = any(phrase in block for phrase in (
-                  "entradas a la venta",
-                  "comprar entradas",
-                  "buy tickets",
-                  "tickets on sale",
-              ))
-              tickets_available = has_date and has_sale
+                  match = re.search(
+                      rf"({target['a']}.{{0,1500}}{target['b']}|"
+                      rf"{target['b']}.{{0,1500}}{target['a']})",
+                      text
+                  )
 
-          if not tickets_available:
-              print("Подтверждённой продажи билетов на нужный матч пока нет.")
-              sys.exit(0)
+                  if not match:
+                      continue
 
-          if STATE_FILE.exists():
-              print("Уведомление по этому матчу уже отправлялось.")
-              sys.exit(0)
+                  block = match.group(0)
+                  has_date = any(date in block for date in target["dates"])
+                  has_buy = any(word in block for word in ("comprar", "buy", "tickets", "entradas"))
+                  has_price = bool(re.search(r"(?:desde|from)\s*\d+(?:[,.]\d+)?\s*€", block))
+                  waiting_list = "avísame" in block or "notify me" in block
 
-          message = (
-              "⚽ Билеты на Manchester United — Villarreal "
-              "27 января 2027 появились!\\n"
-              f"Официальная страница: {TICKETS_URL}"
-          )
+                  if has_date and has_buy and has_price and not waiting_list:
+                      found.append(target)
 
-          payload = json.dumps({
-              "chat_id": os.environ["TELEGRAM_CHAT_ID"],
-              "text": message,
-              "disable_web_page_preview": True
-          }).encode("utf-8")
+              except Exception as error:
+                  print(f"Ошибка при проверке {target['name']}: {error}")
 
-          telegram_request = Request(
-              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
-              data=payload,
-              headers={"Content-Type": "application/json"},
-              method="POST"
-          )
+          for target in found:
+              state = Path(target["state"])
+              if not state.exists():
+                  send(f"⚽ Открыта продажа билетов: {target['name']}!\nКупить: {target['url']}")
+                  state.write_text("Уведомление отправлено.\n", encoding="utf-8")
 
-          with urlopen(telegram_request, timeout=30) as response:
-              result = json.loads(response.read().decode("utf-8"))
-
-          if not result.get("ok"):
-              raise RuntimeError("Telegram не принял сообщение")
-
-          STATE_FILE.write_text("Уведомление отправлено.\n", encoding="utf-8")
-          print("Уведомление отправлено.")
+          if os.environ.get("WORKFLOW_SCHEDULE") == "0 18 * * *" and not found:
+              send(
+                  "📅 Ежедневная проверка: билеты на Atlético Madrid — Manchester United "
+                  "и Villarreal — Manchester United пока не появились."
+              )
           PY
 
-      - name: Запомнить отправленное уведомление
+      - name: Запомнить отправленные уведомления
         run: |
-          if git diff --quiet; then
-            exit 0
-          fi
+          if git diff --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/man-utd-villarreal-2027-alert-sent.txt
-          git commit -m "Запомнить уведомление о билетах"
+          git add .github
+          git commit -m "Запомнить отправленные уведомления"
           git push
