@@ -1,0 +1,37 @@
+name: Check Villarreal tickets
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check ticket page
+        run: |
+          echo "Checking Villarreal ticket page..."
+          curl -L -s "https://villarrealcf.es/en/venta-de-entradas/" > page.html
+
+      - name: Send Telegram notification
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          import os
+          import requests
+
+          token = os.environ["BOT_TOKEN"]
+          chat_id = os.environ["CHAT_ID"]
+
+          url = f"https://api.telegram.org/bot{token}/sendMessage"
+          text = "🔔 Проверка Villarreal — Manchester United выполнена."
+
+          requests.post(url, data={
+              "chat_id": chat_id,
+              "text": text
+          })
+          PY
