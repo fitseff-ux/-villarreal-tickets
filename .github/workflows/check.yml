@@ -2,8 +2,8 @@ name: Проверка билетов Manchester United — Villarreal
 
 on:
   schedule:
-    - cron: "17 * * * *" # каждый час, время GitHub — UTC
-  workflow_dispatch: # позволяет запустить проверку вручную
+    - cron: "17 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,9 +14,9 @@ jobs:
 
     steps:
       - name: Получить файлы репозитория
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Проверить появление билетов
+      - name: Проверить официальные объявления Villarreal
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -26,61 +26,88 @@ jobs:
           import os
           import re
           import sys
+          from datetime import datetime, timezone
           from pathlib import Path
+          from urllib.parse import urlencode
           from urllib.request import Request, urlopen
 
-          TICKETS_URL = "https://villarrealcf.es/en/venta-de-entradas/"
-          STATE_FILE = Path(".github/man-utd-villarreal-alert-sent.txt")
-
-          request = Request(
-              TICKETS_URL,
-              headers={"User-Agent": "Mozilla/5.0 (GitHub Actions ticket checker)"}
+          STATE_FILE = Path(".github/man-utd-villarreal-2027-alert-sent.txt")
+          API_URL = (
+              "https://villarrealcf.es/wp-json/wp/v2/posts?"
+              + urlencode({
+                  "search": "Manchester United",
+                  "per_page": 100,
+                  "after": "2026-08-01T00:00:00"
+              })
           )
+
+          def get_json(url):
+              request = Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0 (GitHub Actions ticket checker)"}
+              )
+              with urlopen(request, timeout=30) as response:
+                  return json.loads(response.read().decode("utf-8"))
 
           try:
-              with urlopen(request, timeout=30) as response:
-                  html = response.read().decode("utf-8", errors="ignore")
+              posts = get_json(API_URL)
           except Exception as error:
-              print(f"Не удалось открыть страницу билетов: {error}")
+              print(f"Не удалось проверить официальный сайт: {error}")
               sys.exit(1)
 
-          text = re.sub(r"<[^>]+>", " ", html)
-          text = re.sub(r"\s+", " ", text).lower()
-
-          has_teams = "manchester united" in text and "villarreal" in text
-          sale_words = (
-              "entradas a la venta",
-              "buy tickets",
-              "tickets on sale",
-              "comprar entradas",
-              "comprar",
-              "buy",
+          date_patterns = (
+              r"27\s+de\s+enero\s+de\s+2027",
+              r"27\s+enero\s+2027",
+              r"27\s+january\s+2027",
+              r"27/01/2027",
+              r"2027-01-27",
           )
-          tickets_available = has_teams and any(word in text for word in sale_words)
+          sale_patterns = (
+              r"entradas.*(?:a la venta|venta|comprar)",
+              r"(?:a la venta|comprar).*entradas",
+              r"tickets?.*(?:on sale|buy)",
+              r"(?:on sale|buy).*tickets?",
+          )
 
-          if not tickets_available:
-              print("Билеты на нужный матч пока не найдены.")
+          found_post = None
+
+          for post in posts:
+              title = post.get("title", {}).get("rendered", "")
+              content = post.get("content", {}).get("rendered", "")
+              text = re.sub(r"<[^>]+>", " ", title + " " + content)
+              text = re.sub(r"\s+", " ", text).lower()
+
+              has_teams = "manchester united" in text and "villarreal" in text
+              has_date = any(re.search(pattern, text) for pattern in date_patterns)
+              has_sale = any(re.search(pattern, text) for pattern in sale_patterns)
+
+              if has_teams and has_date and has_sale:
+                  found_post = post
+                  break
+
+          if not found_post:
+              print("Нового подтверждённого объявления о билетах пока нет.")
               sys.exit(0)
 
           if STATE_FILE.exists():
-              print("Уведомление уже было отправлено ранее.")
+              print("Уведомление по этому матчу уже отправлялось.")
               sys.exit(0)
 
-          token = os.environ["TELEGRAM_BOT_TOKEN"]
-          chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          link = found_post.get("link", "https://villarrealcf.es/")
           message = (
-              "⚽ Похоже, билеты на Manchester United — Villarreal появились!\\n"
-              f"Проверьте и купите на официальной странице: {TICKETS_URL}"
+              "⚽ Билеты на Manchester United — Villarreal, "
+              "27 января 2027, появились в официальном объявлении Villarreal!\\n"
+              f"Проверить: {link}"
           )
 
           payload = json.dumps({
-              "chat_id": chat_id,
+              "chat_id": os.environ["TELEGRAM_CHAT_ID"],
               "text": message,
               "disable_web_page_preview": True
           }).encode("utf-8")
 
           telegram_request = Request(
-              f"https://api.telegram.org/bot{token}/sendMessage",
+              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
               data=payload,
               headers={"Content-Type": "application/json"},
               method="POST"
@@ -92,9 +119,11 @@ jobs:
           if not result.get("ok"):
               raise RuntimeError("Telegram не принял сообщение")
 
-          STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-          STATE_FILE.write_text("Уведомление отправлено.\n", encoding="utf-8")
-          print("Уведомление отправлено.")
+          STATE_FILE.write_text(
+              "Уведомление о билетах отправлено.\n",
+              encoding="utf-8"
+          )
+          print("Подтверждённое уведомление отправлено.")
           PY
 
       - name: Запомнить отправленное уведомление
@@ -104,6 +133,6 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/man-utd-villarreal-alert-sent.txt
+          git add .github/man-utd-villarreal-2027-alert-sent.txt
           git commit -m "Запомнить уведомление о билетах"
           git push
